@@ -1,0 +1,225 @@
+import asyncio
+import logging
+from datetime import datetime
+from typing import Dict, List, Optional
+from dataclasses import dataclass
+import ccxt
+from ccxt.async_support import binance, bybit, kucoin
+
+# Настройка красивого логирования
+logging.basicConfig(
+    level=logging.INFO,
+    format='\033[92m%(asctime)s\033[0m - \033[94m%(name)s\033[0m - \033[93m%(levelname)s\033[0m - %(message)s'
+)
+
+
+@dataclass
+class ArbitrageOpportunity:
+    """Класс для хранения арбитражной возможности"""
+    symbol: str
+    path: List[str]
+    profit_percent: float
+    volume: float
+    timestamp: datetime
+
+    def __str__(self):
+        return f"🔄 {self.symbol} | 📈 {self.profit_percent:.2f}% | 🛣️ {' → '.join(self.path)}"
+
+
+class TriangleArbitrageBot:
+    """Бот для треугольного арбитража между биржами"""
+
+    def __init__(self, config: Dict):
+        self.config = config
+        self.logger = logging.getLogger('TriangleArbitrage')
+        self.exchanges = {}
+        self.setup_exchanges()
+
+    def setup_exchanges(self):
+        """Инициализация подключений к биржам"""
+        exchange_configs = {
+            'binance': {
+                'apiKey': self.config.get('binance_api_key', 'YOUR_BINANCE_API_KEY'),
+                'secret': self.config.get('binance_secret', 'YOUR_BINANCE_SECRET'),
+                'enableRateLimit': True,
+                'sandbox': self.config.get('sandbox_mode', True),
+            },
+            'bybit': {
+                'apiKey': self.config.get('bybit_api_key', 'YOUR_BYBIT_API_KEY'),
+                'secret': self.config.get('bybit_secret', 'YOUR_BYBIT_SECRET'),
+                'enableRateLimit': True,
+                'sandbox': self.config.get('sandbox_mode', True),
+            },
+            'kucoin': {
+                'apiKey': self.config.get('kucoin_api_key', 'YOUR_KUCOIN_API_KEY'),
+                'secret': self.config.get('kucoin_secret', 'YOUR_KUCOIN_SECRET'),
+                'enableRateLimit': True,
+                'sandbox': self.config.get('sandbox_mode', True),
+            }
+        }
+
+        for name, config in exchange_configs.items():
+            try:
+                exchange_class = getattr(ccxt.async_support, name)
+                self.exchanges[name] = exchange_class(config)
+                self.logger.info(f"✅ {name.capitalize()} подключен")
+            except Exception as e:
+                self.logger.error(f"❌ Ошибка подключения к {name}: {e}")
+
+    async def fetch_market_prices(self, symbols: List[str]) -> Dict[str, Dict[str, float]]:
+        """Получение цен для всех символов на всех биржах"""
+        prices = {}
+
+        for exchange_name, exchange in self.exchanges.items():
+            prices[exchange_name] = {}
+            for symbol in symbols:
+                try:
+                    ticker = await exchange.fetch_ticker(symbol)
+                    prices[exchange_name][symbol] = ticker['last'] if ticker['last'] else ticker['close']
+                except Exception as e:
+                    self.logger.warning(f"⚠️ Не удалось получить {symbol} с {exchange_name}: {e}")
+                    prices[exchange_name][symbol] = None
+
+        return prices
+
+    def find_triangle_opportunities(self, prices: Dict[str, Dict[str, float]]) -> List[ArbitrageOpportunity]:
+        """Поиск треугольных арбитражных возможностей"""
+        opportunities = []
+        symbols = list(next(iter(prices.values())).keys())
+        exchanges = list(prices.keys())
+
+        # Проверяем все возможные треугольные пути
+        for base_symbol in symbols:
+            for intermediate_symbol in symbols:
+                if base_symbol == intermediate_symbol:
+                    continue
+
+                for final_symbol in symbols:
+                    if final_symbol in [base_symbol, intermediate_symbol]:
+                        continue
+
+                    # Формируем треугольный путь: A -> B -> C -> A
+                    path = [base_symbol, intermediate_symbol, final_symbol, base_symbol]
+                    # Ищем лучшие цены на разных биржах для каждого шага
+                    best_path = self.find_best_exchange_path(prices, path)
+
+                    if best_path and len(best_path) == 3:
+                        profit_percent = self.calculate_triangle_profit(best_path)
+
+                        if profit_percent > self.config.get('min_profit_threshold', 0.3):
+                            opportunity = ArbitrageOpportunity(
+                                symbol=base_symbol,
+                                path=[f"{best_path[0][0]}({best_path[0][1]})",
+                                      f"{best_path[1][0]}({best_path[1][1]})",
+                                      f"{best_path[2][0]}({best_path[2][1]})"],
+                                profit_percent=profit_percent,
+                                volume=1000,  # Можно добавить расчет объема
+                                timestamp=datetime.now()
+                            )
+                            opportunities.append(opportunity)
+
+        return sorted(opportunities, key=lambda x: x.profit_percent, reverse=True)
+
+    def find_best_exchange_path(self, prices: Dict, path: List[str]) -> List:
+        """Находит лучшие биржи для каждого шага треугольника"""
+        best_path = []
+
+        for i in range(len(path) - 1):
+            buy_symbol = path[i]
+            sell_symbol = path[i + 1]
+
+            best_exchange = None
+            best_price = 0
+
+            for exchange_name, exchange_prices in prices.items():
+                if buy_symbol in exchange_prices and sell_symbol in exchange_prices:
+                    price = exchange_prices[sell_symbol] / exchange_prices[buy_symbol] if i == 0 else exchange_prices[sell_symbol]
+                    if price > best_price:
+                        best_price = price
+                        best_exchange = exchange_name
+
+            if best_exchange:
+                best_path.append((best_exchange, f"{buy_symbol}→{sell_symbol}", best_price))
+
+        return best_path if len(best_path) == 3 else None
+
+    def calculate_triangle_profit(self, path: List) -> float:
+        """Расчет прибыли для треугольного арбитража"""
+        if len(path) != 3:
+            return 0
+
+        # Начальный капитал (условно 1 единица)
+        capital = 1.0
+
+        # Проходим по всем трем шагам
+        for exchange, trade, rate in path:
+            capital *= rate
+            # Учитываем комиссию (примерно 0.1% на шаг)
+            capital *= 0.999
+
+        # Прибыль в процентах
+        profit_percent = (capital - 1.0) * 100
+        return profit_percent
+
+    async def monitor_opportunities(self, symbols: List[str] = None):
+        """Основной цикл мониторинга"""
+        if symbols is None:
+            symbols = ['BTC/USDT', 'ETH/USDT', 'ADA/USDT', 'DOT/USDT']
+
+        self.logger.info("🚀 Запуск треугольного арбитражного бота...")
+        self.logger.info(f"📊 Мониторинг символов: {', '.join(symbols)}")
+
+        try:
+            while True:
+                prices = await self.fetch_market_prices(symbols)
+                opportunities = self.find_triangle_opportunities(prices)
+
+                if opportunities:
+                    self.logger.info(f"🎯 Найдено {len(opportunities)} возможностей:")
+                    for opp in opportunities[:3]:  # Показываем топ-3
+                        color = "🟢" if opp.profit_percent > 1.0 else "🟡"
+                        self.logger.info(f"{color} {opp}")
+                else:
+                    self.logger.info("🔍 Возможностей не найдено")
+
+                await asyncio.sleep(self.config.get('scan_interval', 5))
+
+        except KeyboardInterrupt:
+            self.logger.info("🛑 Остановка бота по запросу пользователя")
+        except Exception as e:
+            self.logger.error(f"💥 Критическая ошибка: {e}")
+        finally:
+            await self.close_exchanges()
+
+            async def close_exchanges(self):
+                """Корректное закрытие соединений"""
+                for name, exchange in self.exchanges.items():
+                    try:
+                        await exchange.close()
+                        self.logger.info(f"🔒 {name.capitalize()} отключен")
+                    except Exception as e:
+                        self.logger.error(f"❌ Ошибка отключения {name}: {e}")
+
+        # Конфигурация
+        CONFIG = {
+            'binance_api_key': 'YOUR_BINANCE_API_KEY',
+            'binance_secret': 'YOUR_BINANCE_SECRET',
+            'bybit_api_key': 'YOUR_BYBIT_API_KEY',
+            'bybit_secret': 'YOUR_BYBIT_SECRET',
+            'kucoin_api_key': 'YOUR_KUCOIN_API_KEY',
+            'kucoin_secret': 'YOUR_KUCOIN_SECRET',
+            'min_profit_threshold': 0.3,  # Минимальная прибыль 0.3%
+            'scan_interval': 3,  # Сканирование каждые 3 секунды
+            'sandbox_mode': True,  # Тестовый режим
+        }
+
+        async def main():
+            """Основная функция запуска"""
+            bot = TriangleArbitrageBot(CONFIG)
+            await bot.monitor_opportunities()
+
+        if name == "__main__":
+            try:
+                asyncio.run(main())
+            except KeyboardInterrupt:
+                print("\nthe end")
